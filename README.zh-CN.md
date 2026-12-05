@@ -90,6 +90,52 @@ damage = frames × unit / 10
 
 ---
 
+## 进度显示
+
+可选的屏幕数字，显示每次抹消走到哪了：第一帧是 `0%`，单位被抹掉前是 `100%`。
+它仿照 Phobos `DigitalDisplayType` 的配置面实现——键名、锚点算法、`Text.Color`
+分档全都一样——但**不会**去调用 Phobos 的 `DigitalDisplayTypeClass`，因为那个类
+没有导出。
+
+只有在任意一个已加载的 INI 里存在 `[TemporalTime]` 段时才会启用，没有别的开关。
+
+| 键 | 默认 | 含义 |
+|---|---|---|
+| `Enabled` | `yes` | 段存在之后的总结开关 |
+| `Percentage` | `yes` | 显示 `45%` 还是裸数字 `45` |
+| `Align` | `Center` | 文本在其框内的对齐：`Left` / `Center` / `Right` |
+| `Anchor` | `Center,Bottom` | 挂在选择框的哪个点上：`Left` / `Center` / `Right` 配 `Top` / `Center` / `Bottom` |
+| `Offset` | `0,5` | 锚点之后的像素偏移，`X,Y` |
+| `Text.Color` | `255,255,255` | 基础颜色，`R,G,B` |
+| `Text.Color.Yellow` | `255,255,0` | 低于黄色阈值时用这个颜色 |
+| `Text.Color.Red` | `255,0,0` | 低于红色阈值时用这个颜色 |
+| `Text.Color.ConditionYellow` | `0.5` | 进度低于这个比例时切黄 |
+| `Text.Color.ConditionRed` | `0.25` | 进度低于这个比例时切红 |
+
+阈值读的是**进度**，不是血量：刚被抹了一下的单位算“红”，快抹完的算“白”。
+这一点和 Phobos 的 `TemporalLife` 正好相反，那个是从 100% 往下数剩余。
+
+锚点和偏移跟 Phobos 用同一套算法，所以步兵框（`length = 8`）和载具/建筑框
+（`length = 17`）在同一个 `Offset` 下相差 26px。如果数字在步兵头上偏高、在坦克
+头上正好，原因就是这个——`Center,Bottom` 配 `Offset=0,5` 是按载具调的，步兵要
+用 `Offset=0,31`。
+
+```ini
+[TemporalTime]
+Enabled=yes
+Percentage=yes
+Align=Center
+Anchor=Center,Bottom
+Offset=0,5
+Text.Color=255,255,255
+Text.Color.Yellow=255,220,0
+Text.Color.Red=255,80,80
+Text.Color.ConditionYellow=0.5
+Text.Color.ConditionRed=0.25
+```
+
+---
+
 ## 实例
 
 ### 只加命中伤害

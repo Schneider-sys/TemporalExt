@@ -91,6 +91,57 @@ Buildings get that one point of damage first for a reason. Ares hooks `BuildingC
 
 ---
 
+## Progress readout
+
+An optional on-screen counter showing how far each warp has got, `0%` at the
+first tick and `100%` right before the unit is removed. It re-implements
+Phobos's `DigitalDisplayType` config surface rather than calling into it —
+same key names, same anchor maths, same `Text.Color` ladder — because
+`DigitalDisplayTypeClass` lives in Phobos and is not exported.
+
+It is off until a `[TemporalTime]` section exists in any of the loaded INI
+files. Nothing else enables it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | `yes` | Master switch once the section exists |
+| `Percentage` | `yes` | Print `45%` instead of `45`. `no` shows the bare number |
+| `Align` | `Center` | Text alignment inside its box: `Left` / `Center` / `Right` |
+| `Anchor` | `Center,Bottom` | Which point of the selection bracket the text hangs off: `Left` / `Center` / `Right` and `Top` / `Center` / `Bottom` |
+| `Offset` | `0,5` | Pixel offset applied after the anchor, `X,Y` |
+| `Text.Color` | `255,255,255` | Base colour, `R,G,B` |
+| `Text.Color.Yellow` | `255,255,0` | Colour used below the yellow threshold |
+| `Text.Color.Red` | `255,0,0` | Colour used below the red threshold |
+| `Text.Color.ConditionYellow` | `0.5` | Fraction of progress below which yellow kicks in |
+| `Text.Color.ConditionRed` | `0.25` | Fraction of progress below which red kicks in |
+
+The thresholds are read as *progress*, not as health: a warp that has only
+just started counts as "red", one nearly finished counts as "white". That is
+the opposite direction from Phobos's `TemporalLife`, which counts down from
+100%.
+
+Anchor and offset follow the same maths as Phobos, which means the infantry
+bracket (`length = 8`) and the vehicle/building bracket (`length = 17`) sit
+26px apart for the same `Offset`. If the counter looks high over infantry and
+right over tanks, that is why — `Center,Bottom` with `Offset=0,5` is tuned for
+vehicles, and infantry will need `Offset=0,31`.
+
+```ini
+[TemporalTime]
+Enabled=yes
+Percentage=yes
+Align=Center
+Anchor=Center,Bottom
+Offset=0,5
+Text.Color=255,255,255
+Text.Color.Yellow=255,220,0
+Text.Color.Red=255,80,80
+Text.Color.ConditionYellow=0.5
+Text.Color.ConditionRed=0.25
+```
+
+---
+
 ## Examples
 
 ### Just impact damage
