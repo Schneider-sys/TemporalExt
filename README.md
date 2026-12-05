@@ -26,7 +26,7 @@ Everything lives on the **warhead** section (`[ChronoBeam]`, whatever you use).
 | `TemporalDamage.OnImpact` | `0` | Damage applied once, on the frame the bullet detonates, across `CellSpread` |
 | `TemporalDamage.OnInterrupt` | `2` | Damage mode when the warp is cut short. `1` = flat value, `2` = scaled by progress |
 | `TemporalDamage.InterruptDamage` | `-1` | Shared by both modes. Mode 1 uses it as the damage. Mode 2 uses it as per-frame damage; `-1` means "use the weapon's Damage" |
-| `TemporalDamage.OnImpactCellSpread` | `-1` | Radius used by `OnImpact`. `-1` = the warhead's own `CellSpread` |
+| `TemporalDamage.OnImpactCellSpread` | `0` | Radius used by `OnImpact`. `0` = the warhead's own `CellSpread` |
 | `TemporalDamage.InterruptCellSpread` | `0` | Radius used by interrupt damage, centred on the warped target. `0` = target only |
 | `TemporalDamage.DeathAnim` | empty | Animation played when this damage kills. Empty = `[General] WarpAway=` |
 

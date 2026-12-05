@@ -254,7 +254,7 @@ struct Cfg
 	int  impact = 0;           // TemporalDamage.OnImpact
 	int  onInterrupt = 2;      // TemporalDamage.OnInterrupt: 1=固定 2=Temporal式
 	int  interruptDamage = -1; // TemporalDamage.InterruptDamage, -1=武器 Damage
-	float impactSpread = -1.0f;    // TemporalDamage.OnImpactCellSpread, -1=用弹头 CellSpread
+	float impactSpread = 0.0f;     // TemporalDamage.OnImpactCellSpread, 0=用弹头 CellSpread
 	float interruptSpread = 0.0f;  // TemporalDamage.InterruptCellSpread, 0=只打主目标
 };
 
@@ -279,7 +279,7 @@ static Cfg& GetCfg(WarheadTypeClass* pWH)
 		cfg.impact = ReadInt(pWH->ID, "TemporalDamage.OnImpact", 0);
 		cfg.onInterrupt = ReadInt(pWH->ID, "TemporalDamage.OnInterrupt", 2);
 		cfg.interruptDamage = ReadInt(pWH->ID, "TemporalDamage.InterruptDamage", -1);
-		cfg.impactSpread = ReadFloat(pWH->ID, "TemporalDamage.OnImpactCellSpread", -1.0f);
+		cfg.impactSpread = ReadFloat(pWH->ID, "TemporalDamage.OnImpactCellSpread", 0.0f);
 		cfg.interruptSpread = ReadFloat(pWH->ID, "TemporalDamage.InterruptCellSpread", 0.0f);
 	}
 	return cfg;
@@ -724,7 +724,7 @@ DEFINE_HOOK(0x4694B4, BulletClass_Detonate_TemporalDamage, 6)
 		if (cfg.enabled && cfg.impact > 0)
 		{
 			std::vector<TechnoClass*> victims;
-			const float impactSpread = (cfg.impactSpread >= 0.0f) ? cfg.impactSpread : pWH->CellSpread;
+			const float impactSpread = (cfg.impactSpread > 0.0f) ? cfg.impactSpread : pWH->CellSpread;
 			CollectImpactTargets(pBullet, pOwner, pWH, impactSpread, victims);
 
 			for (TechnoClass* pVictim : victims)

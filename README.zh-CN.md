@@ -26,7 +26,7 @@
 | `TemporalDamage.OnImpact` | `0` | 命中瞬间对弹着点范围内的目标造成的伤害，`0` = 不触发 |
 | `TemporalDamage.OnInterrupt` | `2` | 抹消中断时的伤害模式：`1` = 固定伤害，`2` = 按抹消进度折算 |
 | `TemporalDamage.InterruptDamage` | `-1` | 两种模式共用。模式 1 直接当伤害打出去；模式 2 当「每帧伤害」参与折算，`-1` 表示用**武器 Damage** |
-| `TemporalDamage.OnImpactCellSpread` | `-1` | `OnImpact` 的作用半径。`-1` = 用弹头自己的 `CellSpread` |
+| `TemporalDamage.OnImpactCellSpread` | `0` | `OnImpact` 的作用半径。`0` = 用弹头自己的 `CellSpread` |
 | `TemporalDamage.InterruptCellSpread` | `0` | 中断伤害的作用半径，圆心是**被抹消的目标**。`0` = 只打主目标 |
 | `TemporalDamage.DeathAnim` | 空 | 被这套伤害直接打死时播的动画。不写就用 `[General] WarpAway=` |
 
