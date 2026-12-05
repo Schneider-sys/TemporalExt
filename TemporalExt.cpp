@@ -126,6 +126,14 @@ static int ReadInt(const char* pSection, const char* pKey, int defaultValue)
 	return atoi(text.c_str());
 }
 
+static float ReadFloat(const char* pSection, const char* pKey, float defaultValue)
+{
+	std::string text;
+	if (!ReadString(pSection, pKey, text))
+		return defaultValue;
+	return static_cast<float>(atof(text.c_str()));
+}
+
 static int ReadTristate(const char* pSection, const char* pKey)
 {
 	std::string text;
@@ -246,6 +254,8 @@ struct Cfg
 	int  impact = 0;           // TemporalDamage.OnImpact
 	int  onInterrupt = 2;      // TemporalDamage.OnInterrupt: 1=固定 2=Temporal式
 	int  interruptDamage = -1; // TemporalDamage.InterruptDamage, -1=武器 Damage
+	float impactSpread = -1.0f;    // TemporalDamage.OnImpactCellSpread, -1=用弹头 CellSpread
+	float interruptSpread = 0.0f;  // TemporalDamage.InterruptCellSpread, 0=只打主目标
 };
 
 static std::map<WarheadTypeClass*, Cfg> g_cfg;
@@ -269,6 +279,8 @@ static Cfg& GetCfg(WarheadTypeClass* pWH)
 		cfg.impact = ReadInt(pWH->ID, "TemporalDamage.OnImpact", 0);
 		cfg.onInterrupt = ReadInt(pWH->ID, "TemporalDamage.OnInterrupt", 2);
 		cfg.interruptDamage = ReadInt(pWH->ID, "TemporalDamage.InterruptDamage", -1);
+		cfg.impactSpread = ReadFloat(pWH->ID, "TemporalDamage.OnImpactCellSpread", -1.0f);
+		cfg.interruptSpread = ReadFloat(pWH->ID, "TemporalDamage.InterruptCellSpread", 0.0f);
 	}
 	return cfg;
 }
@@ -629,9 +641,8 @@ static void KillTargetWithAnim(TechnoClass* pTarget, WarheadTypeClass* pWH, Tech
 // 命中伤害的目标收集：以弹着点所在格为圆心，按 CellSpread 的菱形距离判定
 // ---------------------------------------------------------------------------
 static void CollectImpactTargets(BulletClass* pBullet, TechnoClass* pOwner,
-	WarheadTypeClass* pWH, std::vector<TechnoClass*>& out)
+	WarheadTypeClass* pWH, float spread, std::vector<TechnoClass*>& out)
 {
-	const float spread = pWH->CellSpread;
 	if (spread <= 0.0f)
 	{
 		if (TechnoClass* pDirect = abstract_cast<TechnoClass*>(pBullet->Target))
@@ -666,6 +677,38 @@ static void CollectImpactTargets(BulletClass* pBullet, TechnoClass* pOwner,
 	}
 }
 
+// 以任意坐标为圆心收集 TechnoClass（中断伤害范围化用）
+static void CollectTargetsAround(CoordStruct center, float spread,
+	TechnoClass* pOwner, std::vector<TechnoClass*>& out)
+{
+	if (spread <= 0.0f)
+		return;
+
+	CellClass* pCenterCell = MapClass::Instance.GetCellAt(center);
+	if (!pCenterCell)
+		return;
+	const CellStruct centerCell = pCenterCell->MapCoords;
+	const int radius = spread > 6.0f ? 6 : static_cast<int>(spread);
+	if (radius <= 0)
+		return;
+
+	std::set<TechnoClass*> seen;
+	for (TechnoClass* pTechno : TechnoClass::Array)
+	{
+		if (!pTechno || pTechno == pOwner || !pTechno->IsAlive || pTechno->InLimbo)
+			continue;
+
+		const CellStruct cell = MapClass::Instance.GetCellAt(pTechno->GetCoords())->MapCoords;
+		const int dx = cell.X - centerCell.X;
+		const int dy = cell.Y - centerCell.Y;
+		if (CellSpread::GetDistance(dx, dy) > static_cast<size_t>(radius))
+			continue;
+
+		if (seen.insert(pTechno).second)
+			out.push_back(pTechno);
+	}
+}
+
 DEFINE_HOOK(0x4694B4, BulletClass_Detonate_TemporalDamage, 6)
 {
 	GET(BulletClass*, pBullet, ESI);
@@ -681,7 +724,8 @@ DEFINE_HOOK(0x4694B4, BulletClass_Detonate_TemporalDamage, 6)
 		if (cfg.enabled && cfg.impact > 0)
 		{
 			std::vector<TechnoClass*> victims;
-			CollectImpactTargets(pBullet, pOwner, pWH, victims);
+			const float impactSpread = (cfg.impactSpread >= 0.0f) ? cfg.impactSpread : pWH->CellSpread;
+			CollectImpactTargets(pBullet, pOwner, pWH, impactSpread, victims);
 
 			for (TechnoClass* pVictim : victims)
 			{
@@ -839,16 +883,32 @@ static void SettleInterruptDamage(TemporalClass* pThis)
 						HouseClass* pHouse = (pOwner && pOwner->Owner) ? pOwner->Owner : nullptr;
 						const int before = damage;
 
-						if (damage >= pTarget->Health)
-						{
-							KillTargetWithAnim(pTarget, pWH, pOwner, damage);
-						}
-						else
-						{
-							pTarget->ReceiveDamage(&damage, 0, pWH, pOwner, true, false, pHouse);
+						// 中断伤害范围化：以被抹消目标为圆心，范围内每个目标都吃同样的伤害
+						std::vector<TechnoClass*> extraVictims;
+						if (cfg.interruptSpread > 0.0f)
+							CollectTargetsAround(pTarget->GetCoords(), cfg.interruptSpread, pOwner, extraVictims);
 
-							LogLine("[interrupt] t=%p wh=%s before=%d after=%d remain=%d progress=%d%%",
-								pTarget, pWH->ID, before, damage, pThis->WarpRemaining, progress);
+						auto applyTo = [&](TechnoClass* pVictim)
+						{
+							if (!pVictim || !IsTechnoAlive(pVictim) || !pVictim->IsAlive || pVictim->InLimbo)
+								return;
+							int dmg = damage;
+							if (dmg >= pVictim->Health)
+								KillTargetWithAnim(pVictim, pWH, pOwner, dmg);
+							else
+								pVictim->ReceiveDamage(&dmg, 0, pWH, pOwner, true, false, pHouse);
+						};
+
+						applyTo(pTarget);
+						LogLine("[interrupt] t=%p wh=%s before=%d remain=%d progress=%d%% victims=%d",
+							pTarget, pWH->ID, before, pThis->WarpRemaining, progress,
+							static_cast<int>(extraVictims.size()) + 1);
+
+						for (TechnoClass* pExtra : extraVictims)
+						{
+							if (pExtra == pTarget) continue;
+							applyTo(pExtra);
+							LogLine("[interrupt-splash] t=%p wh=%s dmg=%d", pExtra, pWH->ID, damage);
 						}
 					}
 					}
