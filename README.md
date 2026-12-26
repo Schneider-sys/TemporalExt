@@ -1,262 +1,231 @@
-**English** | [简体中文](README.zh-CN.md)
-
 # TemporalExt
 
-Gives the **Temporal warhead** in Yuri's Revenge the one thing it never had: damage.
+English | [简体中文](README.zh-CN.md)
 
-A `Temporal=yes` warhead in vanilla does one thing — erase the target after a countdown. During those frames the target takes zero damage. If the warp gets interrupted halfway (caster stops firing, target walks out of range, caster dies), nothing happens at all: the countdown just stops and the unit walks away with a leftover warp state and full health.
+TemporalExt is a standalone Syringe extension DLL for *Command & Conquer: Red Alert 2 – Yuri's Revenge* (`gamemd.exe` + Ares + Phobos + Syringe). For **weapon warheads marked `Temporal=yes`** it adds two capabilities:
 
-This DLL fills that hole:
+1. **Damage settlement** when the bullet hits (OnImpact) and when an ongoing erasure is interrupted (OnInterrupt);
+2. **Progress readout** (`[TemporalTime]`): draws the erased progress of a target being warped as `0% → 100%`.
 
-- **On impact** — deal a flat amount of damage over the warhead's normal `CellSpread`
-- **On interrupt** — pay out damage proportional to how far the warp already got
-- **On kill** — if either of the above kills the target, skip the engine's death path entirely and play a Temporal-style animation instead
+Starting with this revision, **all configuration is read from the engine's `CCINIClass* pINI` passed into `TypeClass::LoadFromINI`**. There is no scanning of on-disk `rulesmd.ini` / `ra2md.ini`, no `GetPrivateProfileString*`, and no enumeration or parsing of any INI file. Ares `[#include]` and Phobos `[$Include]` are expanded by the engine-side INI reader; this extension only reads the already-expanded `pINI`.
 
-Written as a standalone Syringe extension. It does not modify `TemporalClass`, does not replace the engine's warp loop, and does not touch Ares or Phobos internals, so it runs alongside them without stepping on their hooks.
+- Toolchain: MSVC (x86) + [YRpp headers](https://github.com/Phobos-developers/Phobos-YRpp) (`Syringe.h`, `Helpers/Macro.h`, …)
+- Output: `TemporalExt.dll` in the repository root; intermediates in `build/`
+- Changes: [CHANGELOG.md](CHANGELOG.md); samples: [examples/example.ini](examples/example.ini), [examples/example.zh-CN.ini](examples/example.zh-CN.ini)
 
----
-
-## Warhead keys
-
-Everything lives on the **warhead** section (`[ChronoBeam]`, whatever you use).
-
-| Key | Default | What it does |
-|---|---|---|
-| `TemporalDamage.Enabled` | `no` | Master switch. Nothing below works until this is `yes` |
-| `TemporalDamage.OnImpact` | `0` | Damage applied once, on the frame the bullet detonates, across `CellSpread` |
-| `TemporalDamage.OnInterrupt` | `2` | Damage mode when the warp is cut short. `1` = flat value, `2` = scaled by progress |
-| `TemporalDamage.InterruptDamage` | `-1` | Shared by both modes. Mode 1 uses it as the damage. Mode 2 uses it as per-frame damage; `-1` means "use the weapon's Damage" |
-| `TemporalDamage.OnImpactCellSpread` | `0` | Radius used by `OnImpact`. `0` = the warhead's own `CellSpread` |
-| `TemporalDamage.InterruptCellSpread` | `0` | Radius used by interrupt damage, centred on the warped target. `0` = target only |
-| `TemporalDamage.DeathAnim` | empty | Animation played when this damage kills. Empty = `[General] WarpAway=` |
-
-No global section keys.
+> Note: this revision was verified by compiling, reading the PE `.syhks` section back and statically checking hook occupancy / instruction boundaries. It has **not been run in-game** — see "Known limitations and risks" at the end.
 
 ---
 
-## How the damage works
+## 1. Features and configuration
 
-### 1. On impact
+### 1.1 `[TemporalDamage]`: warhead section (section name = warhead ID)
 
-The frame the bullet goes off, every valid target inside `CellSpread` takes `OnImpact` damage.
+These keys live in the **warhead's own section** (for example `[MY_TEMPORAL_WARHEAD]`); every key carries the `TemporalDamage.` prefix. If `TemporalDamage.Enabled` is omitted or `no`, every feature is inert for that warhead (the default state).
 
-This goes through the normal `ReceiveDamage` path, so **Verses, armor, friendly fire and CellSpread falloff all apply exactly as the engine would**.
+| Key (inside the warhead section) | Type | Default | Values / semantics |
+| --- | --- | --- | --- |
+| `TemporalDamage.Enabled` | bool | `no` | Master switch. `yes/YES/true/1` = on, `no/NO/false/0` = off, other text falls back to `no`. When the key is absent the legacy key `Temporal.Damage` is honoured (the old source used that name by mistake); `TemporalDamage.Enabled` wins when both exist. |
+| `TemporalDamage.OnImpact` | int | `0` | Damage dealt at the impact frame, once per affected target. `<= 0` does nothing. |
+| `TemporalDamage.OnInterrupt` | int | `2` | Interrupt settlement mode. `1` = flat damage; any other value (including `2`) = progress-scaled. |
+| `TemporalDamage.InterruptDamage` | int | `-1` | Mode `1`: flat damage, `<= 0` deals nothing. Mode `2`: `< 0` means "use the engine step" (`unitDamage = step`), `>= 0` uses that value as `unitDamage` (`0` deals nothing). |
+| `TemporalDamage.OnImpactCellSpread` | float | `0.0` | If `> 0`, overrides the warhead's own `CellSpread` as the impact damage radius. |
+| `TemporalDamage.InterruptCellSpread` | float | `0.0` | If `> 0`, interrupt damage splashes around the warped target to every live `TechnoClass` within that radius. The radius is capped in code at `min(6, (int)spread)`; `< 1` means no splash. `0` = main target only. |
+| `TemporalDamage.DeathAnim` | string | empty | Death animation (AnimType ID) played when this damage kills the target. Empty/omitted falls back to `[General] WarpAway=`. |
 
-If that hit happens to kill, it falls through to the kill handling below.
+Numeric values are **not clamped** (other than the radius cap noted above), preserving the old semantics: damage is passed to `ReceiveDamage`, so `Verses`, armour and friendly-fire rules apply as usual.
 
-### 2. On interrupt
-
-When a `TemporalClass` gets torn down before its countdown finishes — caster stops firing, target leaves range, caster dies — damage is paid out based on progress.
-
-**Mode 1 (`OnInterrupt=1`)** — flat:
-
-```
-damage = TemporalDamage.InterruptDamage
-```
-
-**Mode 2 (`OnInterrupt=2`)** — scaled:
+Progress formula for mode `2` (see `src/Features/TemporalDamage/InterruptSettlement.cpp`):
 
 ```
-step   = weapon Damage          (the engine's WarpPerStep, how much it removes each frame)
-unit   = InterruptDamage >= 0 ? InterruptDamage : step
-erased = 10 * MaxHP - WarpRemaining
-frames = erased / step
-damage = frames * unit / 10
+step    = sum of per-frame warp steps of every Temporal in the chain
+          (fallback: this Temporal's WarpPerStep, or 1)
+frames  = erased / step                 erased = 10 * MaxHP - WarpRemaining
+unitDamage = (InterruptDamage >= 0 ? InterruptDamage : step)
+damage  = frames * unitDamage / 10      (integer arithmetic)
 ```
 
-Why `/10` and not something simpler: a full warp removes `10 * MaxHP` worth of progress, so dividing by 10 makes a *complete* warp deal exactly `MaxHP` — one clean kill — and a half-finished warp deal half that. It lines up with the engine's real numbers instead of inventing a second scale.
+With a full warp and `unitDamage = step`, `damage = MaxHP`. If other Temporal links still hold the target (`NextTemporal` / `PrevTemporal` non-null), the interrupt damage is deferred until the last Temporal lets go, and settles at most once per frame (`LastInterruptFrame`).
 
-The nice part is stacking: `WarpRemaining` is maintained by the engine, and when several Temps are latched onto the same target the engine subtracts `ΣDamage` per frame. So `erased` grows faster, `frames` is larger, and the interrupt payout automatically scales with however many casters were involved. No extra config needed.
+### 1.2 `[TemporalTime]`: global section (progress readout)
 
-**Interrupt damage ignores Verses.** It is applied with `IgnoreDefenses=true` on purpose — otherwise a `Verses=...,0%` tail on a ChronoBeam-style warhead folds the whole thing to zero.
+A fixed global section name, not a warhead key. If the section exists and `Enabled` is not `no`, the readout is on. It shows the **erased** amount `0% → 100%` (opposite direction to Phobos' `TemporalLife`).
 
-### 3. On kill
+| Key | Type | Default | Values / semantics |
+| --- | --- | --- | --- |
+| `Enabled` | bool | `yes` (when the section exists) | Explicit `no` turns the readout off. |
+| `Percentage` | bool | `yes` | `yes` prints `45%`; `no` prints `erased/total`, e.g. `450/1000`. |
+| `Align` | string | `Center` | Text alignment: `Left` / `Center` / `Right` (case-sensitive; unknown values keep the default). |
+| `Anchor` | string | `Center,Bottom` | `horizontal,vertical` or just vertical. Horizontal: `Left/Center/Right`; vertical: `Top/Center/Bottom` (case-sensitive; unrecognised parts keep the default). |
+| `Offset` | int,int | `0,0` | Pixel offset. The samples use `0,5` for vehicles/buildings and `0,31` for infantry. |
+| `Text.Color` | rgb | `255,255,255` | Normal colour; all three components must be in `0..255` or the whole value is ignored. |
+| `Text.Color.Yellow` | rgb | `255,255,0` (when the key is absent) | Colour for the yellow band; the band is enabled only when a valid value is present. |
+| `Text.Color.Red` | rgb | `255,0,0` (when the key is absent) | Colour for the red band; the band is enabled only when a valid value is present. |
+| `Text.Color.ConditionYellow` | double | `0.5` | Show yellow when progress ratio (0..1) `<=` this value. |
+| `Text.Color.ConditionRed` | double | `0.25` | Show red when progress ratio `<=` this value (checked before yellow). |
 
-If either source produces damage `>= current HP`, the engine's death path is skipped:
+When `Text.Color.Yellow` / `Text.Color.Red` are absent, the calculation still uses the built-in default yellow/red colours; only the "explicitly enabled" flag stays unset. `ConditionYellow` / `ConditionRed` are read straight as doubles, as before.
 
-```
-play TemporalDamage.DeathAnim (or [General] WarpAway=)
-  -> buildings: one point of damage first, to drop the prism network
-  -> RegisterDestruction / RegisterKill (so the killer still gets veterancy)
-  -> Limbo() + UnInit()
-```
+### 1.3 Config key → LoadFromINI source mapping
 
-So a unit killed this way never plays:
+| Scope | Section | Keys | LoadFromINI stage it is read in | Reader (source file) |
+| --- | --- | --- | --- | --- |
+| Warhead damage config | Warhead section `pWH->ID` (e.g. `[MY_TEMPORAL_WARHEAD]`) | `TemporalDamage.Enabled` (fallback `Temporal.Damage`), `OnImpact`, `OnInterrupt`, `InterruptDamage`, `OnImpactCellSpread`, `InterruptCellSpread`, `DeathAnim` | Success epilogue of `WarheadTypeClass::LoadFromINI`, hook `0x75DEA0` (`size=5`), `pWH = ESI`, `pINI = [esp+0x150]` | `Config::LoadTemporalDamageConfig(pWH, pINI)`, `src/Config/DamageConfig.cpp` |
+| Progress readout (global) | `[TemporalTime]` | `Enabled`, `Percentage`, `Align`, `Anchor`, `Offset`, `Text.Color*`, `Text.Color.ConditionYellow/Red` | Same `WarheadTypeClass::LoadFromINI` hook `0x75DEA0`; re-read from the same include-expanded `pINI` on every warhead load | `Config::LoadTemporalDisplayConfig(pINI)`, `src/Config/DisplayConfig.cpp` |
 
-- its `DeathAnims`
-- its `DeathWeapon`
-- wreck debris or the death sound
+Timing and fallbacks:
 
-Buildings get that one point of damage first for a reason. Ares hooks `BuildingClass::ReceiveDamage` to call `PrismForwarding.RemoveFromNetwork()`. If a prism tower just disappears via `UnInit`, the network keeps a dangling sender pointer and the next prism damage anywhere on the map jumps into freed memory. One point of damage while the tower is still valid lets Ares unhook it cleanly.
+- `WarheadTypeClass::LoadFromINI` runs once per warhead during rules loading, **long before the first draw**, so the draw hook `0x6D468A` only reads the in-memory `GetTemporalDisplayConfig()`. It never lazily reads `pINI` and never touches disk.
+- Only the success epilogue `0x75DEA0` (`mov al,1; pop edi; pop esi; pop ebp`) is hooked. **A warhead whose section does not exist at all** in the rules leaves through the failure epilogue at `0x75DEAF` and never reaches this hook; it gets the built-in default config (`enabled=false`), so no feature can accidentally turn on.
+- If `[TemporalTime]` is **absent** from a given `pINI`, the previously read result is kept (disabled on the first call). This prevents an unrelated `pINI` without that section from wiping a display config that was already read. `pINI == nullptr`, or the section existing with `Enabled=no`, results in "disabled".
+- On a rules reload `LoadFromINI` runs again and the config refreshes (the warhead entry is overwritten by `WarheadTypeClass*`; once `TemporalDamage.Enabled` becomes `no`, no runtime settlement happens for it).
+- There is no other disk fallback: the source contains no `GetPrivateProfile*`, `g_iniFiles`, `CollectIniFiles` or any scanning/parsing of on-disk rules files. The only file written is the debug log `TemporalExt.log` (see "Logging").
 
 ---
 
-## Progress readout
+## 2. Hook compliance
 
-An optional on-screen counter showing how far each warp has got, `0%` at the
-first tick and `100%` right before the unit is removed. It re-implements
-Phobos's `DigitalDisplayType` config surface rather than calling into it —
-same key names, same anchor maths, same `Text.Color` ladder — because
-`DigitalDisplayTypeClass` lives in Phobos and is not exported.
+Rule: **every hook returns `0`** (Ares style). Syringe replays the overwritten original bytes and jumps back into the original function, so `return 0` hooks on the same address chain with Ares / Kratos / Phobos. `size` covers exactly the complete instructions we need and never the middle of another hook's instructions.
 
-It is off until a `[TemporalTime]` section exists in any of the loaded INI
-files. Nothing else enables it.
+| Address | Size | Original bytes (replayed) | Hook name | Return | Same-address occupants (scan) |
+| --- | --- | --- | --- | --- | --- |
+| `0x4694BB` | 6 | `mov ecx, [ecx+0x274]` | `TemporalExt_BulletClass_Detonate_TemporalDamage` | `0` | none (self only); the old `0x4694B4` was handed over to Phobos |
+| `0x75DEA0` | 5 | `mov al, 1; pop edi; pop esi; pop ebp` | `TemporalExt_WarheadTypeClass_LoadFromINI_Config` | `0` | Ares.dll(5), Kratos.dll(5), Phobos.dll(5), all `return 0` |
+| `0x71A895` | 5 | `cmp dword [esi+0x28], ebx; jne …` | `TemporalExt_TemporalClass_Update_BuildingUnlink` | `0` | none (self only) |
+| `0x71ABC0` | 6 | `push ebx; push esi; mov esi, ecx; xor ebx, ebx` | `TemporalExt_TemporalClass_LetGo_InterruptDamage` | `0` | none (self only) |
+| `0x71ADE0` | 4 | `push ebx; push esi; mov esi, ecx` | `TemporalExt_TemporalClass_Detach_InterruptDamage` | `0` | none (self only); the adjacent `0x71ADE4` is Phobos' 5-byte hook and begins where ours ends |
+| `0x6D468A` | 5 | `mov eax, [0x886fa4]` | `TemporalExt_TacticalClass_Draw_TemporalTime` | `0` | none (self only) |
 
-| Key | Default | Meaning |
-|---|---|---|
-| `Enabled` | `yes` | Master switch once the section exists |
-| `Percentage` | `yes` | Print `45%` instead of `45`. `no` shows the bare number |
-| `Align` | `Center` | Text alignment inside its box: `Left` / `Center` / `Right` |
-| `Anchor` | `Center,Bottom` | Which point of the selection bracket the text hangs off: `Left` / `Center` / `Right` and `Top` / `Center` / `Bottom` |
-| `Offset` | `0,5` | Pixel offset applied after the anchor, `X,Y` |
-| `Text.Color` | `255,255,255` | Base colour, `R,G,B` |
-| `Text.Color.Yellow` | `255,255,0` | Colour used below the yellow threshold |
-| `Text.Color.Red` | `255,0,0` | Colour used below the red threshold |
-| `Text.Color.ConditionYellow` | `0.5` | Fraction of progress below which yellow kicks in |
-| `Text.Color.ConditionRed` | `0.25` | Fraction of progress below which red kicks in |
+All registrations live in `src/Hooks/HookRegistry.cpp`.
 
-The thresholds are read as *progress*, not as health: a warp that has only
-just started counts as "red", one nearly finished counts as "white". That is
-the opposite direction from Phobos's `TemporalLife`, which counts down from
-100%.
+### 2.1 Moving `0x4694B4 → 0x4694BB`
 
-Anchor and offset follow the same maths as Phobos, which means the infantry
-bracket (`length = 8`) and the vehicle/building bracket (`length = 17`) sit
-26px apart for the same `Offset`. If the counter looks high over infantry and
-right over tanks, that is why — `Center,Bottom` with `Offset=0,5` is tuned for
-vehicles, and infantry will need `Offset=0,31`.
+Relevant disassembly of the vanilla `BulletClass::Detonate` Temporal branch (`gamemd.exe`, ImageBase `0x400000`):
 
-```ini
-[TemporalTime]
-Enabled=yes
-Percentage=yes
-Align=Center
-Anchor=Center,Bottom
-Offset=0,5
-Text.Color=255,255,255
-Text.Color.Yellow=255,220,0
-Text.Color.Red=255,80,80
-Text.Color.ConditionYellow=0.5
-Text.Color.ConditionRed=0.25
 ```
+0x4694B4  mov ecx, [esi+0xB0]        ; ecx = pBullet->Owner (pOwner)
+0x4694BA  push edi                   ; [esp] = EDI = the argument that will be passed to Fire
+0x4694BB  mov ecx, [ecx+0x274]       ; <-- this extension hooks here now (6 bytes)
+0x4694C1  call 0x71AF20              ; Fire(...) — executed by the original code
+0x4694C6  jmp 0x469AA4
+```
+
+- The old implementation hooked `0x4694B4` (6 bytes), which is shared with Phobos' `BulletClass_Detonate_CheckTemporalController`; it also called `Fire` itself and returned `0x469AA4`, violating the chaining rule.
+- The new implementation hooks `0x4694BB` (an instruction boundary, confirmed 6 bytes by capstone; FREE in the scan). On entry `ESI = pBullet`, `ECX = pOwner`, `EDI` = the argument about to be passed to `Fire` (`[esp]` holds it). Damage settlement and the `g_temporalWH` / `g_temporalWeapon` trigger records still happen **before `Fire`**; then the handler returns `0`, Syringe replays `mov ecx, [ecx+0x274]` and the original code performs `call Fire` followed by `jmp 0x469AA4`. We no longer call `Fire` ourselves.
+- Target replacement: when a building's "remove from prism network with 1 point of damage" logic needs to swap the `Fire` argument, the handler rewrites `[esp]` (`R->Stack<TechnoClass*>(0, replacement)`), so the vanilla `Fire` receives the replacement target. No other register is modified.
+- Target already killed by the damage: damage settles before `Fire`, so the original code would still call `Fire` on that pointer. The settlement / trigger path therefore checks whether the target is still alive in the world array (`Techno::IsAliveInArray`, `IsAlive`, `InLimbo`, …) before returning a replacement: it falls back to the original `pBullet->Target` if that is still alive, otherwise passes `nullptr` and clears a dangling `TemporalClass::Target`. **The handler always returns `0`**, and `Fire` and the jump are always executed by the original code. (Same protection logic as the old version; not runtime-tested in-game.)
+
+### 2.2 The 4-byte boundary at `0x71ADE0`
+
+The old version occupied 6 bytes, reaching into Phobos' `0x71ADE4` (`TemporalClass_Release_SlaveTargetFix`, 5 bytes). It is now 4 bytes, exactly `push ebx; push esi; mov esi, ecx` (three complete instructions); after replay, execution lands on `0x71ADE4` and Phobos takes over. Nothing overlaps and no instruction is entered in the middle.
+
+### 2.3 How to re-check
+
+`tools/verify_hooks.py` (needs `pefile` and `capstone`):
+
+```
+python tools/verify_hooks.py <path to gamemd.exe> [<mod folder>]
+```
+
+1. Reads `.syhks00` of this project's `TemporalExt.dll` with pefile and prints every `(addr, size)`;
+2. Disassembles `size` bytes from `addr` with capstone and confirms both ends land on instruction boundaries (`OK` / `BAD-BOUNDARY`);
+3. With a mod folder, scans `.syhks*` of every `*.dll` there: lists DLLs sharing an address with each hook (and their sizes) and reports any other DLL whose hook range overlaps ours; duplicate/overlapping self hooks are errors too. Prints `RESULT: PASS` (exit code 0) when everything holds.
+
+The script proves address/range facts only. "Every same-address hook returns `0`" is a source-level property (see `HookRegistry.cpp` and the table above); the script does not disassemble the handlers of those DLLs.
 
 ---
 
-## Examples
+## 3. Building
 
-### Just impact damage
+### 3.1 Requirements
 
-```ini
-[ChronoBeam]
-Temporal=yes
-TemporalDamage.Enabled=yes
-TemporalDamage.OnImpact=30
+- MSVC C++ build tools (x86 toolchain, `vcvars32.bat`), Visual Studio 2017 or later; located through `vswhere.exe`, no machine-specific path is stored.
+- YRpp headers (containing `Syringe.h`, `Helpers/Macro.h`, `CCINIClass.h`, …). By default the script probes `..\_tmp\gh\Phobos-YRpp` **relative to the script**; override with an environment variable:
+
 ```
-
-Every target in the blast takes 30 on the hit frame. The warp itself is untouched.
-
-### Impact + progress-scaled interrupt
-
-```ini
-[ChronoBeam]
-Temporal=yes
-TemporalDamage.Enabled=yes
-TemporalDamage.OnImpact=20
-TemporalDamage.OnInterrupt=2
-TemporalDamage.InterruptDamage=-1
-TemporalDamage.DeathAnim=WARPAWAY
-```
-
-A 125 HP infantry warped halfway then interrupted takes about 62. If that kills it, `WARPAWAY` plays instead of the normal death.
-
-### Flat interrupt penalty
-
-```ini
-[ChronoBeam]
-Temporal=yes
-TemporalDamage.Enabled=yes
-TemporalDamage.OnInterrupt=1
-TemporalDamage.InterruptDamage=200
-```
-
-Doesn't matter how far the warp was — interrupting it costs a flat 200.
-
-### Amplified interrupt
-
-```ini
-[ChronoBeam]
-Temporal=yes
-TemporalDamage.Enabled=yes
-TemporalDamage.OnInterrupt=2
-TemporalDamage.InterruptDamage=40
-```
-
-`InterruptDamage` is far above the engine's `WarpPerStep`, so interrupting halfway hits much harder than half a health bar. Good for "break the beam, pay for it".
-
-### Default death animation
-
-```ini
-[ChronoBeam]
-Temporal=yes
-TemporalDamage.Enabled=yes
-TemporalDamage.OnInterrupt=2
-; TemporalDamage.DeathAnim omitted -> [General] WarpAway=
-```
-
-### Off
-
-```ini
-[ChronoBeam]
-Temporal=yes
-TemporalDamage.Enabled=no
-; or just omit every TemporalDamage.* key, which is the same thing
-```
-
----
-
-## Installation
-
-1. Drop `TemporalExt.dll` into the mod folder, next to `gamemd.exe`
-2. Make sure `SyringeEx.dll` is loaded
-3. Add the keys to your warhead section
-4. Start the game
-
-Removing it is just deleting the DLL and the keys.
-
-**INI is read from split files.** The DLL walks `rulesmd.ini`, `ra2md.ini`, `rules.ini`, `ra2.ini`, every `rules*.ini` next to it, plus anything reachable through `[$Include]` / `[#include]`, recursively.
-
----
-
-## Building
-
-The included `build.bat` locates Visual Studio through `vswhere` and defaults the header path to `..\_tmp\gh\Phobos-YRpp`:
-
-```bat
+set YRPP_DIR=<folder that contains Syringe.h>
 build.bat
 ```
 
-Set `YRPP_DIR` to your Syringe/YRpp header folder if it lives elsewhere.
+### 3.2 One-click build
+
+```
+build.bat
+```
+
+- Uses relative paths only (`%~dp0`) and checks `YRPP_DIR\Syringe.h`, `vswhere.exe` and `vcvars32.bat`; a missing item prints `[ERROR]` and exits non-zero;
+- Flags: `/nologo /LD /O2 /EHsc /std:c++20 /GS- /MT /utf-8`, plus `SYR_VER=2`, `/DHAS_EXCEPTIONS=0`, `/DNOMINMAX`, `/D_CRT_SECURE_NO_WARNINGS`, `/D_WIN32_WINNT=0x0601`, `/DNTDDI_VERSION=0x06010000`;
+- The 12 `.cpp` files are listed explicitly (no wildcards), so the build is reproducible;
+- Output: `TemporalExt.dll` in the project root; `.obj`, `.exp`, `.lib`, `.map`, `.pdb` all go to `build\`; no `build.log` is written;
+- On failure the script prints `[ERROR] build failed.` and returns non-zero.
+
+Self-check after building:
+
+```
+python tools/verify_hooks.py <path to gamemd.exe> <mod folder>
+```
+
+(omit the second argument to check only this DLL's `.syhks` and instruction boundaries).
+
+### 3.3 Repository hygiene
+
+`.gitignore` ignores `build/`, `*.obj`, `*.exp`, `*.lib`, `*.pdb`, `*.map`, `*.ilk`, `*.dll`, `*.log`, etc. Build products and logs are not committed; sources, build script, samples and docs are.
 
 ---
 
-## Hooks
+## 4. Layout
 
-Three hooks, each verified byte-by-byte against `gamemd.exe` 1.001:
-
-| Address | Size | Purpose |
-|---|---|---|
-| `0x4694B4` | 6 | `BulletClass::Detonate` — settle `OnImpact`, then continue the vanilla `Fire` |
-| `0x71A895` | 5 | Before the warp completes — let a building drop its prism network |
-| `0x71ABC0` | 6 | `TemporalClass::LetGo` — settle interrupt damage |
-| `0x71ADE0` | 6 | `TemporalClass::Detach` — same, for the engine-clears-target path |
-| `0x6D468A` | 5 | Optional `[TemporalTime]` progress readout |
-
-`return 0` replays whatever bytes the hook overwrote, so the original instruction stream stays intact.
+```
+TemporalExt/
+├─ build.bat                       one-click build (relative-path probing for YRpp / VS)
+├─ README.md / README.zh-CN.md     English / Chinese docs
+├─ CHANGELOG.md                    change log
+├─ examples/
+│  ├─ example.ini                  English samples (generic section [MY_TEMPORAL_WARHEAD])
+│  └─ example.zh-CN.ini            Chinese samples
+├─ tools/
+│  └─ verify_hooks.py              PE read-back + instruction boundaries + occupancy check
+└─ src/
+   ├─ Entry.cpp                    DllMain: log init only, no INI scanning
+   ├─ Core/                        infrastructure
+   │  ├─ IniReader.{h,cpp}         read-only CCINIClass wrapper (bool/int/float/double/color/point/string/exists)
+   │  ├─ Log.{h,cpp}               append-only TemporalExt.log
+   │  └─ TechnoUtils.{h,cpp}       alive / array helpers
+   ├─ Config/                      pINI config reading (the only config source)
+   │  ├─ DamageConfig.{h,cpp}      warhead section [TemporalDamage] keys → per-warhead config table
+   │  └─ DisplayConfig.{h,cpp}     global section [TemporalTime] → display config
+   ├─ Features/
+   │  ├─ TemporalDamage/
+   │  │  ├─ TemporalState.{h,cpp}          trigger context cache (warhead / weapon / target)
+   │  │  ├─ ImpactSettlement.{h,cpp}       impact damage settlement
+   │  │  ├─ InterruptSettlement.{h,cpp}    interrupt damage settlement
+   │  │  └─ TargetElimination.{h,cpp}      lethal damage + custom death animation
+   │  └─ TemporalDisplay/
+   │     └─ TemporalDisplay.{h,cpp}        progress readout drawing
+   └─ Hooks/
+      └─ HookRegistry.cpp          6 DEFINE_HOOK registrations and register reads (all return 0)
+```
 
 ---
 
-## Known limits
+## 5. Logging
 
-- The `[TemporalTime]` readout is a re-implementation of Phobos's `DigitalDisplayType`. Same config keys and same anchor math, but it does **not** call Phobos's `DigitalDisplayTypeClass` — that class isn't exported, and hardcoding offsets into someone else's DLL is how you break on their next release.
-- Tested against YR 1.001 with Ares 3.0p1 and Phobos 0.5.0.0-alpha1. Other build numbers will have different addresses.
-- The interrupt payout fires from both `LetGo` and `Detach` because the engine uses both paths depending on whether the target left range or got cleared. Both go through one shared function, so no double-pay.
+`DllMain` opens `TemporalExt.log` next to the executable (append mode). It never reads any INI. Useful lines when troubleshooting:
+
+- `[init] TemporalExt loaded (config via TypeClass::LoadFromINI pINI)`
+- `[config] warhead=<ID> enabled=1 …` (parsed values, only for enabled warheads)
+- `[config] TemporalTime enabled=1 …` (when `[TemporalTime]` was read and enabled)
+
+The log is a build/runtime product and is ignored by `.gitignore`.
+
+---
+
+## 6. Known limitations and risks (stated plainly)
+
+- **Not run in-game.** This revision was verified by compiling, reading `.syhks` back and static checks. The new hook sites and timings (`0x75DEA0`, `0x4694BB`, …) come from disassembling `gamemd.exe` and comparing with Phobos sources; runtime behaviour still needs to be checked after loading the DLL into the mod (the game was not started and the mod folder was not modified here).
+- **The mod folder still holds the old DLL.** Per the task constraints the mod folder was not touched; the changes take effect only after the newly built `TemporalExt.dll` is copied there.
+- `[TemporalTime]` is read only during `WarheadTypeClass::LoadFromINI`: if no warhead goes through that function (e.g. `[WarheadTypes]` is empty), the display config is never read and stays disabled. That is the intended fallback under "no lazy loading, no disk reads".
+- If a `pINI` lacks `[TemporalTime]`, the previous value is kept; removing the section from the rules and reloading therefore also keeps the last read value (trade-off to avoid an accidental wipe).
+- `TemporalDamage.OnInterrupt` only distinguishes `1` from "anything else": `0` behaves as progress mode, like `2`, as in the old version.
+- `InterruptCellSpread` radius is capped at 6 cells and truncated to whole cells (`(int)spread`; `< 1` = no splash), as before.
+- The `Fire` protection for a target killed during impact settlement and the deferred settlement for stacked Temporals are carried over from the old logic; no new in-game verification was added.

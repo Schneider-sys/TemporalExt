@@ -1,8 +1,19 @@
+# Build intermediates and outputs
+build/
+_build.log
 *.obj
 *.exp
 *.lib
 *.pdb
 *.map
-_build.log
-*.log
+*.ilk
+*.idb
+*.iobj
+*.ipdb
 *.dll
+*.log
+*.tmp
+
+# Python cache (tools/)
+__pycache__/
+*.pyc
